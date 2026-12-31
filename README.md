@@ -5,8 +5,8 @@ An Audiobookshelf client applet for a Logitech Squeezebox Radio or UE Smart
 Radio running the [UE Smart Radio Toolkit](https://github.com/HieronymusFox/ue-smart-radio-toolkit).
 It browses the server, opens the books heard recently at their saved position,
 and plays them through the radio's player and its stock Now Playing screen.
-With the Favorites package installed, preset key bindings are stored in its
-shared favorite slots; existing bindings move over once.
+Preset slots are provided by the Favorites applet (Settings > Favorites);
+without it holding a preset key shows a message that it is not installed.
 
 The applet is a 3rd-party package for the UE Smart Radio Toolkit. It relies on
 the Toolkit's Standalone Radio Apps package, which supplies the on-radio player

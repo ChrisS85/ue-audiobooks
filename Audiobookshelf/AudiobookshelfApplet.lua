@@ -1203,28 +1203,6 @@ local function _entryBinding(entry)
 	return binding
 end
 
--- Copy the old per-applet preset bindings into the Favorites service once.
-local function _migrateFavorites(self)
-	if not _favoritesAvailable() then return end
-	local settings = self:getSettings()
-	if settings.favoritesMigrated then return end
-	local bindings = settings.bindings
-	if type(bindings) == "table" then
-		for slot, binding in pairs(bindings) do
-			local number = tonumber(slot)
-			local entry = _bindingEntry(binding, settings)
-			if number and entry then
-				pcall(function()
-					appletManager:callService("favoritesAdd", number, entry)
-				end)
-			end
-		end
-	end
-	settings.favoritesMigrated = true
-	self:storeSettings()
-end
-
-
 function _applyBinding(self, binding)
 	local kind = binding and binding.kind
 	local settings = self:getSettings()
@@ -1446,21 +1424,11 @@ end
 
 A held key stores what is on the screen: the highlighted row's target when it has
 one (a book, a series, an author), otherwise the screen itself (the recently
-played list, a book list, the browse menu). A short press opens whatever that key
-holds. While no Audiobookshelf screen is up and no book is playing, both fall
-through to Standalone Radio, which stores and plays radio stations in the same
-slots -- so a slot belongs either to the applet or to a station, never both.
-
-Three applets answer these keys on this radio, in the order Framework asks them
-(it sorts listeners by the magnitude of the priority):
-
-  0.1  this applet, while a key is bound and an Audiobookshelf screen is up
-  0.5  Subsonic's favourite lists (play_preset_N / set_preset_N at -0.5)
-  100  Standalone Radio, which stores and plays radio stations
-
-so a key this applet has bound wins over a Subsonic favourite list and over the
-radio's station in that slot; with nothing bound, or no Audiobookshelf screen up
-for a hold, it declines (EVENT_UNUSED) and the next handler runs as before.
+played list, a book list, the browse menu), in the Favorites applet's shared
+preset slot. A short press of a preset key is handled by Favorites (it opens
+the slot's entry or shows a chooser); this applet only watches the hold action
+on its own screens. Without the Favorites applet a hold shows a message saying
+it is not installed.
 --]]
 
 local function _bindingLabel(self, binding)
@@ -1476,61 +1444,29 @@ local function _holdPreset(self, slot)
 	-- something else to them.
 	local binding = _bindingForWindow(_bindableWindow())
 	if not binding then return EVENT_UNUSED end
+	if not _favoritesAvailable() then
+		_toast(self, _text(self, "ABS_FAVORITES_MISSING"))
+		return EVENT_CONSUME
+	end
 	local settings = self:getSettings()
-	settings.bindings = settings.bindings or {}
 	local stored = {
 		kind = binding.kind, id = binding.id, libraryId = binding.libraryId,
 		sort = binding.sort, desc = binding.desc, label = binding.label,
 		_account = binding._account or Accounts.defaultId(settings),
 	}
-	settings.bindings[tostring(slot)] = stored
-	self:storeSettings()
-	if _favoritesAvailable() then
-		local entry = _bindingEntry(stored, settings)
-		if entry then
-			local ok, replaced = pcall(function()
-				return appletManager:callService("favoritesReplace", slot, entry)
-			end)
-			if not ok or not replaced then
-				log:warn("Audiobookshelf: favoritesReplace failed: ", tostring(replaced))
-			end
-		end
+	local entry = _bindingEntry(stored, settings)
+	if not entry then return EVENT_UNUSED end
+	local ok, replaced = pcall(function()
+		return appletManager:callService("favoritesReplace", slot, entry)
+	end)
+	if not ok or not replaced then
+		log:warn("Audiobookshelf: favoritesReplace failed: ", tostring(replaced))
+		_toast(self, _text(self, "ABS_FAVORITES_MISSING"))
+		return EVENT_CONSUME
 	end
 	log:warn("Audiobookshelf: hold on key ", tostring(slot), " bound ", tostring(binding.kind),
 		" ", tostring(binding.label))
 	_toast(self, string.format(_text(self, "ABS_KEY_SAVED"), tostring(slot), _bindingLabel(self, binding)))
-	return EVENT_CONSUME
-end
-
-
-local function _pressPreset(self, slot)
-	-- The Favorites applet owns play_preset_N at a higher priority while it is
-	-- installed: non-empty slots open there, empty ones fall through to the
-	-- radio's station presets instead of resurrecting an old local binding.
-	if _favoritesAvailable() then return EVENT_UNUSED end
-	local settings = self:getSettings()
-	local binding = settings.bindings and settings.bindings[tostring(slot)]
-	if not binding then return EVENT_UNUSED end
-	local top = _topWindow()
-	-- A Subsonic screen in front owns the preset keys while it is open, and a
-	-- Subsonic track playing in the background does too unless an
-	-- Audiobookshelf screen is up.
-	if top and top._subsonic then return EVENT_UNUSED end
-	if not (top and top._audiobookshelf) and not _ownsAudio() then
-		local ok, playing = pcall(function() return appletManager:callService("subsonicIsPlaying") end)
-		if ok and playing then return EVENT_UNUSED end
-	end
-	local kind = binding.kind
-	local account = binding._account
-	if kind ~= "root" and kind ~= "server" then
-		account = account or Accounts.defaultId(settings)
-		if not Accounts.configured(settings, account) then return EVENT_UNUSED end
-	elseif #Accounts.configuredServers(settings) == 0 then
-		return EVENT_UNUSED
-	end
-	log:warn("Audiobookshelf: key ", tostring(slot), " -> ", tostring(binding.kind), " ",
-		tostring(binding.label))
-	_applyBinding(self, binding)
 	return EVENT_CONSUME
 end
 
@@ -1543,29 +1479,22 @@ end
 
 -- Standalone Radio registers its preset actions in its own init, which can run
 -- after this one, and an action that does not exist yet makes addActionListener
--- return nil; so the whole set is installed at once and retried until it lands.
+-- return nil; so the hold actions are installed at once and retried until they
+-- land. The Favorites applet owns play_preset_N at -0.05.
 function _installPresetKeys(self)
 	if self.presetKeysInstalled then return true end
 	for slot = 1, 6 do
-		if not (_actionExists("play_preset_" .. slot) and _actionExists("set_preset_" .. slot)) then
-			return false
-		end
+		if not _actionExists("set_preset_" .. slot) then return false end
 	end
 	local handles = {}
 	for slot = 1, 6 do
 		local number = slot
-		handles[#handles + 1] = {
-			press = Framework:addActionListener("play_preset_" .. number, self, function(applet)
-				return _pressPreset(applet, number)
-			end, -0.1),
-			hold = Framework:addActionListener("set_preset_" .. number, self, function(applet)
-				return _holdPreset(applet, number)
-			end, -0.1),
-		}
+		handles[#handles + 1] = Framework:addActionListener("set_preset_" .. number, self,
+			function(applet) return _holdPreset(applet, number) end, -0.1)
 	end
 	self.presetKeyHandles = handles
 	self.presetKeysInstalled = true
-	log:warn("Audiobookshelf: preset keys 1-6 are watched")
+	log:warn("Audiobookshelf: preset hold keys 1-6 are watched")
 	return true
 end
 
@@ -1737,7 +1666,8 @@ end
 
 
 -- Delete one server: stop playback if it owns the current book, drop its
--- preset bindings, resume cache and in-memory state, keep everything else.
+-- resume cache and in-memory state, keep everything else. Favorite entries are
+-- removed from the Favorites applet by the caller.
 function _removeServer(self, serverId)
 	local settings = self:getSettings()
 	local book = self.book
@@ -1772,7 +1702,6 @@ end
 
 
 function init(self)
-	_migrateFavorites(self)
 	self.queue = {}
 	self.queueIndex = 0
 	self.queueGeneration = 0
@@ -1824,8 +1753,6 @@ function init(self)
 	end
 
 	-- Preset keys (see the block before the settings section).
-	local settings = self:getSettings()
-	settings.bindings = settings.bindings or {}
 	local attempts = 0
 	local install
 	install = function()

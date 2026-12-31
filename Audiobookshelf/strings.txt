@@ -233,17 +233,14 @@ ABS_KEY_SAVED
 	EN	Key %s: %s
 	FR	Touche %s : %s
 
-ABS_KEY_BOUND
-	DE	Taste %s: %s (drücken zum Löschen)
-	EN	Key %s: %s (press to clear)
-	FR	Touche %s : %s (appuyer pour effacer)
 
 ABS_KEY_EMPTY
 	DE	nichts
 	EN	nothing
 	FR	rien
 
-ABS_KEY_HINT
-	DE	Taste gedrückt halten = diesen Bildschirm belegen
-	EN	Hold a preset key to bind this screen
-	FR	Maintenir une touche pour lier cet écran
+
+ABS_FAVORITES_MISSING
+	DE	Favoriten-Applet ist nicht installiert
+	EN	Favorites applet is not installed
+	FR	L'application Favoris n'est pas installée

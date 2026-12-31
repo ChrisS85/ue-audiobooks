@@ -20,9 +20,7 @@ function defaultSettings(meta)
 	return {
 		servers = {},
 		nextServerId = 1,
-		-- Preset key bindings (settings.bindings) and per-server resume caches.
-		bindings = {},
-		favoritesMigrated = false,
+		-- Per-server resume caches. Preset slots live in the Favorites applet.
 		resumeCaches = {},
 	}
 end

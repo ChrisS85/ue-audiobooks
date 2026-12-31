@@ -1,8 +1,8 @@
--- Server (login) and preset-binding rules for the Audiobookshelf applet.
+-- Server (login) rules for the Audiobookshelf applet.
 --
 -- A "server" is one Audiobookshelf address with its API key and library. It has
 -- a stable id generated once when it is added and never reused; saved preset
--- bindings and resume caches carry that id in their _account field.
+-- resume caches carry that id in their _account field.
 local string = require("string")
 local table = require("table")
 local tostring, pairs, ipairs, type, tonumber = tostring, pairs, ipairs, type, tonumber
@@ -131,7 +131,7 @@ function M.isEmptyServer(server)
 	return true
 end
 
--- Delete a server and the preset bindings / resume cache that belong only to
+-- Delete a server and the resume cache that belong only to
 -- it. The applet stops playback first when that server owns the current book.
 function M.removeServer(settings, id)
 	local kept, found = {}, false
@@ -144,13 +144,6 @@ function M.removeServer(settings, id)
 	end
 	if not found then return false end
 	settings.servers = kept
-	if type(settings.bindings) == "table" then
-		for slot, binding in pairs(settings.bindings) do
-			if type(binding) == "table" and binding._account == id then
-				settings.bindings[slot] = nil
-			end
-		end
-	end
 	if type(settings.resumeCaches) == "table" then
 		settings.resumeCaches[id] = nil
 	end
