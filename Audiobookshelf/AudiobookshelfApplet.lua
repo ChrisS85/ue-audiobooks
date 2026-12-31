@@ -1166,6 +1166,65 @@ local function _bindingForWindow(window)
 end
 
 
+local FAVORITES_SOURCE = "audiobookshelf"
+
+local function _favoritesAvailable()
+	return appletManager.hasService and appletManager:hasService("favoritesEntries")
+end
+
+local function _favoritesCall(name, a, b, c)
+	if not _favoritesAvailable() then return nil end
+	local ok, result = pcall(function() return appletManager:callService(name, a, b, c) end)
+	if not ok then
+		log:warn("Audiobookshelf: Favorites service ", name, " failed: ", tostring(result))
+		return nil
+	end
+	return result
+end
+
+local function _bindingEntry(binding, settings)
+	if type(binding) ~= "table" or not binding.kind then return nil end
+	return {
+		source = FAVORITES_SOURCE,
+		title = binding.label or binding.kind or "?",
+		kind = binding.kind,
+		id = binding.id,
+		account = binding._account or Accounts.defaultId(settings),
+		data = binding,
+	}
+end
+
+local function _entryBinding(entry)
+	if type(entry) ~= "table" or entry.source ~= FAVORITES_SOURCE then return nil end
+	local binding = type(entry.data) == "table" and entry.data or entry
+	if type(binding) ~= "table" or not binding.kind then return nil end
+	if binding._account == nil then binding._account = entry.account end
+	if binding.label == nil then binding.label = entry.title end
+	return binding
+end
+
+-- Copy the old per-applet preset bindings into the Favorites service once.
+local function _migrateFavorites(self)
+	if not _favoritesAvailable() then return end
+	local settings = self:getSettings()
+	if settings.favoritesMigrated then return end
+	local bindings = settings.bindings
+	if type(bindings) == "table" then
+		for slot, binding in pairs(bindings) do
+			local number = tonumber(slot)
+			local entry = _bindingEntry(binding, settings)
+			if number and entry then
+				pcall(function()
+					appletManager:callService("favoritesAdd", number, entry)
+				end)
+			end
+		end
+	end
+	settings.favoritesMigrated = true
+	self:storeSettings()
+end
+
+
 function _applyBinding(self, binding)
 	local kind = binding and binding.kind
 	local settings = self:getSettings()
@@ -1222,6 +1281,14 @@ function _applyBinding(self, binding)
 	else
 		_toast(self, _text(self, "ABS_KEY_EMPTY"))
 	end
+end
+
+
+function audiobookshelfOpenFavorite(self, entry, slot, index)
+	local binding = _entryBinding(entry)
+	if not binding then return false end
+	_applyBinding(self, binding)
+	return true
 end
 
 
@@ -1411,12 +1478,24 @@ local function _holdPreset(self, slot)
 	if not binding then return EVENT_UNUSED end
 	local settings = self:getSettings()
 	settings.bindings = settings.bindings or {}
-	settings.bindings[tostring(slot)] = {
+	local stored = {
 		kind = binding.kind, id = binding.id, libraryId = binding.libraryId,
 		sort = binding.sort, desc = binding.desc, label = binding.label,
 		_account = binding._account or Accounts.defaultId(settings),
 	}
+	settings.bindings[tostring(slot)] = stored
 	self:storeSettings()
+	if _favoritesAvailable() then
+		local entry = _bindingEntry(stored, settings)
+		if entry then
+			local ok, replaced = pcall(function()
+				return appletManager:callService("favoritesReplace", slot, entry)
+			end)
+			if not ok or not replaced then
+				log:warn("Audiobookshelf: favoritesReplace failed: ", tostring(replaced))
+			end
+		end
+	end
 	log:warn("Audiobookshelf: hold on key ", tostring(slot), " bound ", tostring(binding.kind),
 		" ", tostring(binding.label))
 	_toast(self, string.format(_text(self, "ABS_KEY_SAVED"), tostring(slot), _bindingLabel(self, binding)))
@@ -1425,6 +1504,10 @@ end
 
 
 local function _pressPreset(self, slot)
+	-- The Favorites applet owns play_preset_N at a higher priority while it is
+	-- installed: non-empty slots open there, empty ones fall through to the
+	-- radio's station presets instead of resurrecting an old local binding.
+	if _favoritesAvailable() then return EVENT_UNUSED end
 	local settings = self:getSettings()
 	local binding = settings.bindings and settings.bindings[tostring(slot)]
 	if not binding then return EVENT_UNUSED end
@@ -1643,30 +1726,11 @@ function settingsShow(self)
 		{ label = _text(self, "ABS_SERVERS") .. " (" .. tostring(#Accounts.list(settings)) .. ")",
 			servers = true },
 	}
-	-- the preset keys, and how they are set
-	for slot = 1, 6 do
-		local binding = (settings.bindings or {})[tostring(slot)]
-		if binding then
-			entries[#entries + 1] = {
-				label = string.format(_text(self, "ABS_KEY_BOUND"), tostring(slot), _bindingLabel(self, binding)),
-				clearKey = tostring(slot),
-			}
-		end
-	end
-	entries[#entries + 1] = { label = _text(self, "ABS_KEY_HINT"), hint = true }
 	local settingsWindow
 	settingsWindow = _showMenu(self, _text(self, "ABS_SERVER_SETTINGS"), entries, function(entry)
 		if entry.servers then
 			settingsWindow:hide()
 			_showServers(self)
-		elseif entry.hint then
-			return
-		elseif entry.clearKey then
-			local current = self:getSettings()
-			if current.bindings then current.bindings[entry.clearKey] = nil end
-			self:storeSettings()
-			settingsWindow:hide()
-			self:settingsShow()
 		end
 	end)
 end
@@ -1695,6 +1759,7 @@ function _removeServer(self, serverId)
 	end
 	if self.progressMaps then self.progressMaps[serverId] = nil end
 	Accounts.removeServer(settings, serverId)
+	_favoritesCall("favoritesRemoveAccount", FAVORITES_SOURCE, serverId)
 	self:storeSettings()
 end
 
@@ -1707,6 +1772,7 @@ end
 
 
 function init(self)
+	_migrateFavorites(self)
 	self.queue = {}
 	self.queueIndex = 0
 	self.queueGeneration = 0

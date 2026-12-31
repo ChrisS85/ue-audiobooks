@@ -22,6 +22,7 @@ function defaultSettings(meta)
 		nextServerId = 1,
 		-- Preset key bindings (settings.bindings) and per-server resume caches.
 		bindings = {},
+		favoritesMigrated = false,
 		resumeCaches = {},
 	}
 end
@@ -34,6 +35,8 @@ function registerApplet(meta)
 	-- Play one book by id, from the start or from a position in seconds. Used by
 	-- the test probe and by anything that wants to start a book without browsing.
 	meta:registerService("audiobookshelfPlayItem")
+	-- Open a favorite slot entry that the Favorites applet stored for us.
+	meta:registerService("audiobookshelfOpenFavorite")
 end
 
 function configureApplet(meta)
