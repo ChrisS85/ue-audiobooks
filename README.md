@@ -18,7 +18,10 @@ Install
 The radio needs Community Firmware 9.0.2, Standalone Radio Apps 1.0.21 or newer
 and the UE Smart Radio Toolkit 1.1.80 or newer. Install it from the Toolkit's
 **3rd party packages** card: copy the package zip to the Toolkit's packages
-folder, select it and install.
+folder, select it and install. For preset favorite slots also install the
+optional [Favorites](https://github.com/ChrisS85/ue-favorites) applet from its
+own repository; without it the applet still browses and plays, but holding a
+preset key says that Favorites is not installed.
 
 What it does
 ------------
@@ -54,34 +57,29 @@ Settings (Settings > Audiobookshelf server, also the applet's own menu entry)
 Servers lists every Audiobookshelf address with its own Name (shown in the
 menus), Server, Port, API key, library id (empty = the first book library), the
 "report listening position" switch and a connection test; Add new creates one,
-Delete asks first and removes that server's preset bindings, resume cache and
-its part of a playing queue (stopping playback when that server is playing).
+Delete asks first and removes that server's resume cache, its favorite entries
+in the Favorites applet and its part of a playing queue (stopping playback when
+that server is playing).
 With one configured server its Continue listening and Browse rows are the
 Audiobookshelf menu itself; with several, each server is one row there and
-Settings stays at the bottom. Preset keys are device-wide and keep the server
-they were bound on.
+Settings stays at the bottom.
 
 Preset keys
 -----------
 
-Hold a preset key while an Audiobookshelf screen is up and the key is bound to what
-is on that screen:
+Preset slots are provided by the optional [Favorites](https://github.com/ChrisS85/ue-favorites)
+applet (Settings > Favorites). Hold a preset key while an Audiobookshelf screen
+is up and the key is bound to what is on that screen, stored in that slot:
 
 - the **highlighted row's target** when it has one — a book, a series, one author,
   a book list, the recently played list;
 - otherwise the **screen itself** — the browse menu, the search screen.
 
-A short press then opens that binding. The settings screen lists the bindings; a
-press on one clears it. Nothing is bound until you hold a key, so a fresh install
-leaves the preset keys alone.
-
-Preset keys can also be claimed by other applets on the radio. Framework asks
-all listening applets in order of priority, so a binding made here (priority
-0.1) wins over another applet's claim (such as a Subsonic favourite list at
-priority 0.5) and over the radio station stored in that slot by Standalone
-Radio (priority 100). Versions of this applet before the bindings used a numeric
-setting, `resumePreset`; it is migrated to a binding for the recently played
-list on first start.
+A short press opens the slot through Favorites (directly for one entry, with a
+chooser when the slot holds several entries from different applets). Slots are
+managed in Settings > Favorites: hold a key to replace a slot, select an entry
+there to open, move or remove it. Without the Favorites applet holding a preset
+key shows a message saying it is not installed; browsing and playback still work.
 
 Limits worth knowing
 --------------------
@@ -135,5 +133,6 @@ packages. Each has its own repository:
 | Applet | What it does | Repository |
 |---|---|---|
 | Audiobookshelf | Audiobookshelf client with progress sync (this applet) | <https://github.com/ChrisS85/ue-audiobooks> |
+| Favorites | Shared favorite slots for preset keys (optional for this applet) | <https://github.com/ChrisS85/ue-favorites> |
 | Subsonic | Subsonic / OpenSubsonic music, podcast and radio client | <https://github.com/ChrisS85/ue-subsonic> |
 | UPnP Renderer | UPnP / DLNA MediaRenderer for the radio | <https://github.com/ChrisS85/ue-upnp-renderer> |
