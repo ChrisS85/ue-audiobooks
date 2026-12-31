@@ -1734,22 +1734,9 @@ function init(self)
 		end, -0.5)
 	end
 
-	-- Preset keys (see the block before the settings section). A slot that the
-	-- numeric setting of an earlier version named becomes a binding for the
-	-- recently played list, so an existing setup keeps working.
+	-- Preset keys (see the block before the settings section).
 	local settings = self:getSettings()
-	local _, migrated = Accounts.upgradeSettings(settings)
-	if migrated then self:storeSettings() end
 	settings.bindings = settings.bindings or {}
-	local legacy = tonumber(settings.resumePreset) or 0
-	if legacy > 0 then
-		if legacy >= 1 and legacy <= 6 and not settings.bindings[tostring(legacy)] then
-			settings.bindings[tostring(legacy)] = { kind = "recent", label = _text(self, "ABS_RESUME"),
-				_account = Accounts.defaultId(settings) }
-		end
-		settings.resumePreset = nil
-		self:storeSettings()
-	end
 	local attempts = 0
 	local install
 	install = function()
