@@ -1130,11 +1130,25 @@ local function _showBrowse(self, account)
 end
 
 
--- The screen that a held preset key would bind: the topmost Audiobookshelf one.
-local function _bindableWindow()
+-- Popups, context menus and screensavers sit above the real screen without
+-- replacing it. A hidden screen under the active one stays in the stack (jive
+-- keeps it for Back), so an applet window lower in the stack is not "up".
+local function _isOverlayWindow(window)
+	if window.transient or window.alwaysOnTop or window.isScreensaver or window.contextMenu then return true end
+	if window.isContextMenu and window:isContextMenu() then return true end
+	return false
+end
+
+local function _topWindow()
 	for _, window in ipairs(Framework.windowStack or {}) do
-		if window._audiobookshelf then return window end
+		if not _isOverlayWindow(window) then return window end
 	end
+end
+
+-- The screen that a held preset key would bind: the active Audiobookshelf one.
+local function _bindableWindow()
+	local top = _topWindow()
+	if top and top._audiobookshelf then return top end
 end
 
 
@@ -1414,6 +1428,15 @@ local function _pressPreset(self, slot)
 	local settings = self:getSettings()
 	local binding = settings.bindings and settings.bindings[tostring(slot)]
 	if not binding then return EVENT_UNUSED end
+	local top = _topWindow()
+	-- A Subsonic screen in front owns the preset keys while it is open, and a
+	-- Subsonic track playing in the background does too unless an
+	-- Audiobookshelf screen is up.
+	if top and top._subsonic then return EVENT_UNUSED end
+	if not (top and top._audiobookshelf) and not _ownsAudio() then
+		local ok, playing = pcall(function() return appletManager:callService("subsonicIsPlaying") end)
+		if ok and playing then return EVENT_UNUSED end
+	end
 	local kind = binding.kind
 	local account = binding._account
 	if kind ~= "root" and kind ~= "server" then
