@@ -49,9 +49,15 @@ What it does
 
 Settings (Settings > Audiobookshelf server, also the applet's own menu entry)
 ----------------------------------------------------------------------------
-host, port, API key, library id (empty = the first book library), the preset key
-that means "resume latest audiobook" (0 = none, 1–6), and whether the listening
-position is reported back.
+Servers lists every Audiobookshelf address with its own Name (shown in the
+menus), Server, Port, API key, library id (empty = the first book library), the
+"report listening position" switch and a connection test; Add new creates one,
+Delete asks first and removes that server's preset bindings, resume cache and
+its part of a playing queue (stopping playback when that server is playing).
+With one configured server its Continue listening and Browse rows are the
+Audiobookshelf menu itself; with several, each server is one row there and
+Settings stays at the bottom. Preset keys are device-wide and keep the server
+they were bound on.
 
 Preset keys
 -----------

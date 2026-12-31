@@ -37,6 +37,7 @@ local jnt = jnt
 local jiveMain = jiveMain
 local appletManager = appletManager
 local tostring, tonumber, pairs, ipairs, type, pcall = tostring, tonumber, pairs, ipairs, type, pcall
+local require = require
 local math = require("math")
 local os = require("os")
 
@@ -98,31 +99,24 @@ local function _urlEncode(value)
 end
 
 
-local function _configured(settings)
-	return settings ~= nil and (settings.host or "") ~= "" and (settings.apiKey or "") ~= ""
-end
+local Accounts = require("applets.Audiobookshelf.AudiobookshelfAccounts")
 
+local _showServers, _showServerSettings, _showServerMenu, _confirmDeleteServer, _backToServers
 
-local function _port(settings)
-	return tonumber(settings.port) or 13378
-end
-
-
-local function _base(settings)
-	local port = _port(settings)
-	return "http://" .. (settings.host or "") .. (port ~= 80 and (":" .. port) or "")
+local function _base(settings, account)
+	return Accounts.baseUrl(settings, account)
 end
 
 
 -- StreamPlayer builds its own request and can send no headers: the API key
 -- rides in the query, the way the Subsonic applet's token does.
-local function _fileUrl(settings, itemId, ino)
-	return _base(settings) .. "/api/items/" .. itemId .. "/file/" .. ino .. "?token=" .. _urlEncode(settings.apiKey or "")
+local function _fileUrl(settings, itemId, ino, account)
+	return Accounts.fileUrl(settings, account, itemId, ino)
 end
 
 
-local function _coverUrl(settings, itemId, width)
-	return _base(settings) .. "/api/items/" .. itemId .. "/cover?width=" .. tostring(width or 300)
+local function _coverUrl(settings, itemId, width, account)
+	return Accounts.coverUrl(settings, account, itemId, width)
 end
 
 
@@ -154,8 +148,8 @@ end
 
 -- A station id is capped at 192 bytes by sbbase and only has to be stable while
 -- the track plays, so it names the book and the track, never the stream URL.
-local function _stationId(itemId, index)
-	return "audiobookshelf:" .. tostring(itemId) .. ":" .. tostring(index or 0)
+local function _stationId(account, itemId, index)
+	return "audiobookshelf:" .. tostring(account or "-") .. ":" .. tostring(itemId) .. ":" .. tostring(index or 0)
 end
 
 
@@ -227,9 +221,11 @@ is why progress is written through /api/session/<id>/sync rather than a PATCH on
 the progress record.
 --]]
 
-function _request(self, method, path, body, callback, silent)
+function _request(self, method, path, body, callback, silent, account)
 	local settings = self:getSettings()
-	if not _configured(settings) then
+	if account == nil then account = Accounts.defaultId(settings) end
+	local server = Accounts.configuredServer(settings, account)
+	if not server then
 		-- A background request never gets to draw on the screen.
 		if not silent then self:_message("ABS_NOT_CONFIGURED") end
 		callback(nil, "not configured")
@@ -272,7 +268,8 @@ function _request(self, method, path, body, callback, silent)
 	end, true)
 	timer:start()
 
-	local url = _base(settings) .. path
+	local url = _base(settings, account) .. path
+	local port = Accounts.port(server)
 	local payload = body and json.encode(body) or nil
 	local request
 	request = RequestHttp(function(response, err)
@@ -302,8 +299,8 @@ function _request(self, method, path, body, callback, silent)
 	end, method, url, {
 		t_bodySource = payload and ltn12.source.string(payload) or nil,
 		headers = {
-			["Host"] = (settings.host or "") .. ":" .. tostring(_port(settings)),
-			["Authorization"] = "Bearer " .. (settings.apiKey or ""),
+			["Host"] = (server.host or "") .. ":" .. tostring(port),
+			["Authorization"] = "Bearer " .. (server.apiKey or ""),
 			["Content-Type"] = "application/json",
 			["Accept"] = "application/json",
 			-- Content-Length is emitted by SocketHttp from the body; a second one
@@ -315,7 +312,7 @@ function _request(self, method, path, body, callback, silent)
 	-- One socket per request: the server closes the connection after every
 	-- response ("Connection: close"), so a pooled socket would be handed out dead
 	-- and each retry would fail identically. It is freed in finish().
-	sock = SocketHttp(jnt, settings.host, _port(settings), "Audiobookshelf")
+	sock = SocketHttp(jnt, server.host, port, "Audiobookshelf")
 	sock.t_getSendHeaders = function()
 		local headers = { ["User-Agent"] = "SqueezePlay Audiobookshelf" }
 		if payload then headers["Content-Length"] = tostring(#payload) end
@@ -386,16 +383,17 @@ end
 
 --[[ Continue listening ---------------------------------------------------- ]]
 
-function _recentProgress(self, callback)
+function _recentProgress(self, callback, account)
 	self:_request("GET", "/api/me", nil, function(me, err)
 		if not me then callback(nil, err) return end
 		local map = {}
 		for _, entry in ipairs(me.mediaProgress or {}) do
 			if entry.libraryItemId then map[entry.libraryItemId] = entry end
 		end
-		self.progressMap = map
+		self.progressMaps = self.progressMaps or {}
+		self.progressMaps[account] = map
 		callback(map, nil)
-	end, true)
+	end, true, account)
 end
 
 
@@ -403,7 +401,7 @@ end
 -- newest progress write first). The first entry is "the latest audiobook"; the
 -- timestamps are not compared here because this jive's JSON decoder clamps large
 -- integers to 32 bits and two different "lastUpdate" values then compare equal.
-local function _progressItems(self, callback)
+local function _progressItems(self, callback, account)
 	self:_recentProgress(function(map, err)
 		if not map then callback(nil, err) return end
 		self:_request("GET", "/api/me/items-in-progress?limit=25", nil, function(root, err2)
@@ -418,28 +416,31 @@ local function _progressItems(self, callback)
 			local best = list[1]
 			if best then
 				local settings = self:getSettings()
-				settings.resumeCache = {
+				settings.resumeCaches = settings.resumeCaches or {}
+				settings.resumeCaches[account] = {
 					id = best.item.id,
 					title = _itemMeta(best.item).title,
 					time = tonumber(best.progress.currentTime) or 0,
 					updated = os.time(),
+					_account = account,
 				}
 				self:storeSettings()
 			end
 			callback(list, nil)
-		end, true)
-	end)
+		end, true, account)
+	end, account)
 end
 
 
-local function _resumeTarget(self, callback)
+local function _resumeTarget(self, callback, account)
+	if account == nil then account = Accounts.defaultId(self:getSettings()) end
 	_progressItems(self, function(list, err)
 		callback(list and list[1] or nil, err)
-	end)
+	end, account)
 end
 
 
-_resumeLatest = function(self)
+_resumeLatest = function(self, account)
 	if self.wakingResume then return false end
 	self.wakingResume = true
 	_resumeTarget(self, function(best, err)
@@ -448,8 +449,8 @@ _resumeLatest = function(self)
 			_toast(self, _text(self, "ABS_NOTHING_IN_PROGRESS"))
 			return
 		end
-		_playItem(self, best.item, tonumber(best.progress.currentTime) or 0)
-	end)
+		_playItem(self, best.item, tonumber(best.progress.currentTime) or 0, account)
+	end, account)
 	return true
 end
 
@@ -494,8 +495,8 @@ function _playTrack(self, index)
 	entry.rangeStart, entry.positionOffsetMs = nil, nil
 
 	local station = {
-		id = _stationId(book.id, index),
-		stationuuid = _stationId(book.id, index),
+		id = _stationId(book._account, book.id, index),
+		stationuuid = _stationId(book._account, book.id, index),
 		name = book.title or entry.title or "Audiobook",
 		title = book.title or entry.title,
 		source = "audiobookshelf",
@@ -676,7 +677,10 @@ end
 function _syncProgress(self, force)
 	local book = self.book
 	if not book or not book.id or not self.sessionId then return end
-	if self:getSettings().progress == false then return end
+	local settings = self:getSettings()
+	local account = book._account
+	local server = Accounts.server(settings, account)
+	if not server or server.progress == false then return end
 	local now = Framework:getTicks()
 	if not force and self.lastProgressSync and (now - self.lastProgressSync) < PROGRESS_INTERVAL_MS - 1000 then
 		return
@@ -690,7 +694,7 @@ function _syncProgress(self, force)
 		timeListened = 0,
 	}, function(_, err)
 		if err then log:warn("Audiobookshelf progress not stored: ", tostring(err)) end
-	end, true)
+	end, true, account)
 end
 
 
@@ -713,7 +717,7 @@ end
 
 --[[ Starting a book ------------------------------------------------------- ]]
 
-local function _queueFromTracks(self, item, session)
+local function _queueFromTracks(self, item, session, account)
 	local settings = self:getSettings()
 	local tracks, native = {}, true
 	for _, track in ipairs(session.audioTracks or {}) do
@@ -727,7 +731,8 @@ local function _queueFromTracks(self, item, session)
 			duration = tonumber(track.duration) or 0,
 			mime = mime,
 			ino = ino,
-			url = ino and _fileUrl(settings, item.id, ino) or nil,
+			_account = account,
+			url = ino and _fileUrl(settings, item.id, ino, account) or nil,
 		}
 	end
 	return tracks, native
@@ -746,7 +751,7 @@ end
 -- The server offers no seek, so "12 s into this track" becomes a byte offset:
 -- Audiobookshelf serves /api/items/:id/file/:ino with Range support, and the
 -- item detail carries each file's size.
-local function _fileSizes(self, itemId, callback)
+local function _fileSizes(self, itemId, callback, account)
 	self:_request("GET", "/api/items/" .. itemId, nil, function(item, err)
 		if not item then callback(nil, err) return end
 		local sizes = {}
@@ -755,14 +760,14 @@ local function _fileSizes(self, itemId, callback)
 			if file.ino and size then sizes[tostring(file.ino)] = size end
 		end
 		callback(sizes, nil)
-	end, true)
+	end, true, account)
 end
 
 
 -- A book whose files this decoder cannot take (m4b/ALAC, Opus) is streamed as
 -- the server's HLS session, which the server transcodes on the fly. That path
 -- cannot resume: the playlist starts at the beginning of the book.
-local function _playItemHls(self, item, session, meta)
+local function _playItemHls(self, item, session, meta, account)
 	local settings = self:getSettings()
 	local track = (session.audioTracks or {})[1]
 	if not track or not track.contentUrl then
@@ -771,20 +776,22 @@ local function _playItemHls(self, item, session, meta)
 	end
 	self.book = {
 		id = item.id, title = meta.title, author = meta.author,
-		duration = meta.duration, cover = _coverUrl(settings, item.id, 300),
+		duration = meta.duration, cover = _coverUrl(settings, item.id, 300, account),
+		_account = account,
 	}
 	self.queue = { {
 		index = 1, title = meta.title, startOffset = 0, duration = meta.duration,
-		mime = "audio/mpeg", hls = true,
-		url = _base(settings) .. track.contentUrl .. "?token=" .. _urlEncode(settings.apiKey or ""),
+		mime = "audio/mpeg", hls = true, _account = account,
+		url = _base(settings, account) .. track.contentUrl .. "?token=" .. _urlEncode(Accounts.apiKey(settings, account)),
 	} }
 	log:warn("Audiobookshelf: ", tostring(meta.title), " is not a native format; using the HLS session")
 	return _playTrack(self, 1)
 end
 
 
-local function _openBook(self, item, startAt)
+local function _openBook(self, item, startAt, account)
 	local settings = self:getSettings()
+	if account == nil then account = Accounts.defaultId(settings) end
 	local meta = _itemMeta(item)
 	self:_request("POST", "/api/items/" .. item.id .. "/play", { forceDirectPlay = true }, function(session, err)
 		if not session then
@@ -797,9 +804,9 @@ local function _openBook(self, item, startAt)
 			return
 		end
 		self.sessionId = session.id
-		local queue, native = _queueFromTracks(self, item, session)
+		local queue, native = _queueFromTracks(self, item, session, account)
 		if not native or not queue[1].url then
-			_playItemHls(self, item, session, meta)
+			_playItemHls(self, item, session, meta, account)
 			return
 		end
 		local index = _findTrackIndex(queue, tonumber(startAt) or 0)
@@ -808,7 +815,8 @@ local function _openBook(self, item, startAt)
 			title = meta.title,
 			author = meta.author,
 			duration = meta.duration > 0 and meta.duration or (tonumber(session.duration) or 0),
-			cover = _coverUrl(settings, item.id, 300),
+			cover = _coverUrl(settings, item.id, 300, account),
+			_account = account,
 		}
 		self.queue = queue
 		self.lastProgressSync = nil
@@ -826,10 +834,10 @@ local function _openBook(self, item, startAt)
 						tostring(index), " = byte ", tostring(entry.rangeStart), " of ", tostring(size))
 				else
 					log:warn("Audiobookshelf: no file size for track ", tostring(index),
-						"; starting it at 0 instead of ", string.format("%.0f", offset), " s in")
+							"; starting it at 0 instead of ", string.format("%.0f", offset), " s in")
 				end
 				_playTrack(self, index)
-			end)
+			end, account)
 			return
 		end
 		if offset > 5 then
@@ -837,23 +845,29 @@ local function _openBook(self, item, startAt)
 				" starts at 0 instead of ", string.format("%.0f", offset), " s into the file")
 		end
 		_playTrack(self, index)
-	end)
+	end, nil, account)
 end
 
 
-_playItem = function(self, item, startAt)
+_playItem = function(self, item, startAt, account)
 	if not item or not item.id then return false end
-	_openBook(self, item, startAt or 0)
+	if account == nil then account = Accounts.defaultId(self:getSettings()) end
+	if not Accounts.configured(self:getSettings(), account) then
+		self:_message("ABS_NOT_CONFIGURED")
+		return false
+	end
+	_openBook(self, item, startAt or 0, account)
 	return true
 end
 
 
 --[[ Browsing -------------------------------------------------------------- ]]
 
-local function _libraryId(self, callback)
+local function _libraryId(self, callback, account)
 	local settings = self:getSettings()
-	if (settings.libraryId or "") ~= "" then
-		callback(settings.libraryId)
+	local server = Accounts.server(settings, account)
+	if server and tostring(server.libraryId or "") ~= "" then
+		callback(server.libraryId)
 		return
 	end
 	self:_request("GET", "/api/libraries", nil, function(root, err)
@@ -865,11 +879,11 @@ local function _libraryId(self, callback)
 		chosen = chosen or (root.libraries or {})[1]
 		if not chosen then callback(nil, "no library") return end
 		callback(chosen.id)
-	end)
+	end, nil, account)
 end
 
 
-local function _showItems(self, libraryId, sort, desc, page, title)
+local function _showItems(self, libraryId, sort, desc, page, title, account)
 	local path = "/api/libraries/" .. libraryId .. "/items?limit=" .. PAGE_SIZE .. "&page=" .. tostring(page) ..
 		"&sort=" .. _urlEncode(sort) .. "&desc=" .. (desc and "1" or "0") .. "&minified=1"
 	self:_request("GET", path, nil, function(root, err)
@@ -881,7 +895,7 @@ local function _showItems(self, libraryId, sort, desc, page, title)
 			if meta.author ~= "" then label = label .. " — " .. meta.author end
 			entries[#entries + 1] = {
 				label = label, item = item,
-				binding = { kind = "book", id = item.id, label = meta.title },
+				binding = { kind = "book", id = item.id, label = meta.title, _account = account },
 			}
 		end
 		local total = tonumber(root.total) or #entries
@@ -890,17 +904,19 @@ local function _showItems(self, libraryId, sort, desc, page, title)
 		end
 		_showMenu(self, title or _text(self, "ABS_BOOKS"), entries, function(entry)
 			if entry.more then
-				_showItems(self, libraryId, sort, desc, entry.more, title)
+				_showItems(self, libraryId, sort, desc, entry.more, title, account)
 			else
-				self:_showItem(entry.item)
+				self:_showItem(entry.item, account)
 			end
 		end, { kind = "items", libraryId = libraryId, sort = sort, desc = desc,
-			label = title or _text(self, "ABS_BOOKS") })
-	end)
+			label = title or _text(self, "ABS_BOOKS"), _account = account })
+	end, nil, account)
 end
 
 
-function _showItem(self, item)
+function _showItem(self, item, account)
+	local settings = self:getSettings()
+	if account == nil then account = Accounts.defaultId(settings) end
 	local meta = _itemMeta(item)
 	local entries = { { label = _text(self, "ABS_FROM_START"), play = true } }
 	local details = meta.title .. "\n" .. meta.author
@@ -909,7 +925,7 @@ function _showItem(self, item)
 	if meta.tracks > 0 then details = details .. " · " .. tostring(meta.tracks) .. " tracks" end
 
 	local function present()
-		local progress = self.progressMap and self.progressMap[item.id]
+		local progress = self.progressMaps and self.progressMaps[account] and self.progressMaps[account][item.id]
 		local resumeEntry
 		if progress and not progress.isFinished and (tonumber(progress.currentTime) or 0) > 5 then
 			resumeEntry = {
@@ -921,57 +937,61 @@ function _showItem(self, item)
 		entries[#entries + 1] = { label = _text(self, "ABS_DETAILS"), details = details }
 		_showMenu(self, meta.title, entries, function(entry)
 			if entry.play then
-				_playItem(self, item, 0)
+				_playItem(self, item, 0, account)
 			elseif entry.resume then
-				_playItem(self, item, tonumber(progress.currentTime) or 0)
+				_playItem(self, item, tonumber(progress.currentTime) or 0, account)
 			else
 				local window = Window("text_list", meta.title)
 				window:addWidget(Textarea("text", entry.details))
 				self:tieAndShowWindow(window)
 			end
-		end, { kind = "book", id = item.id, label = meta.title })
+		end, { kind = "book", id = item.id, label = meta.title, _account = account })
 	end
 
-	self:_recentProgress(function() present() end)
+	self:_recentProgress(function() present() end, account)
 end
 
 
 -- "title" is silently ignored by the server; the fully qualified path sorts.
-local function _showBooks(self, libraryId)
-	_showItems(self, libraryId, "media.metadata.title", false, 0, _text(self, "ABS_BOOKS"))
+local function _showBooks(self, libraryId, account)
+	_showItems(self, libraryId, "media.metadata.title", false, 0, _text(self, "ABS_BOOKS"), account)
 end
 
 
-local function _showRecent(self, libraryId)
-	_showItems(self, libraryId, "addedAt", true, 0, _text(self, "ABS_RECENT"))
+local function _showRecent(self, libraryId, account)
+	_showItems(self, libraryId, "addedAt", true, 0, _text(self, "ABS_RECENT"), account)
 end
 
 
-local function _seriesBooksMenu(self, libraryId, series)
+local function _seriesBooksMenu(self, libraryId, series, account)
 	local items = {}
 	for _, book in ipairs(series.books or {}) do
 		local meta = _itemMeta(book)
 		items[#items + 1] = { label = meta.title, item = book,
-			binding = { kind = "book", id = book.id, label = meta.title } }
+			binding = { kind = "book", id = book.id, label = meta.title, _account = account } }
 	end
 	_showMenu(self, series.name or "?", items, function(choice)
-		self:_showItem(choice.item)
-	end, { kind = "seriesBooks", libraryId = libraryId, id = series.id, label = series.name })
+		self:_showItem(choice.item, account)
+	end, { kind = "seriesBooks", libraryId = libraryId, id = series.id, label = series.name,
+		_account = account })
 end
 
 
-local function _showSeries(self, libraryId)
+local function _showSeries(self, libraryId, account)
+	local settings = self:getSettings()
 	self:_request("GET", "/api/libraries/" .. libraryId .. "/series?limit=100&sort=" .. _urlEncode("name") .. "&desc=0", nil, function(root, err)
 		if not root then self:_message("ABS_ERROR", err) return end
 		local entries = {}
 		for _, series in ipairs(root.results or {}) do
 			entries[#entries + 1] = { label = series.name or "?", series = series,
-				binding = { kind = "seriesBooks", libraryId = libraryId, id = series.id, label = series.name } }
+				binding = { kind = "seriesBooks", libraryId = libraryId, id = series.id,
+					label = series.name, _account = account } }
 		end
 		_showMenu(self, _text(self, "ABS_SERIES"), entries, function(entry)
-			_seriesBooksMenu(self, libraryId, entry.series)
-		end, { kind = "series", libraryId = libraryId, label = _text(self, "ABS_SERIES") })
-	end)
+			_seriesBooksMenu(self, libraryId, entry.series, account)
+		end, { kind = "series", libraryId = libraryId, label = _text(self, "ABS_SERIES"),
+			_account = account })
+	end, nil, account)
 end
 
 
@@ -981,7 +1001,7 @@ Neither the item query's author filter nor a search by author name gives them on
 this server (the search answers with the author entry and no books), but
 /api/authors/<id>?include=items carries the library items.
 --]]
-local function _showAuthorBooks(self, authorId, name)
+local function _showAuthorBooks(self, authorId, name, account)
 	self:_request("GET", "/api/authors/" .. authorId .. "?include=items", nil, function(author, err)
 		if not author then self:_message("ABS_ERROR", err) return end
 		local items, seen = {}, {}
@@ -992,18 +1012,19 @@ local function _showAuthorBooks(self, authorId, name)
 				local label = meta.title
 				if meta.series ~= "" then label = label .. " — " .. meta.series end
 				items[#items + 1] = { label = label, item = item, sortKey = string.lower(meta.title),
-					binding = { kind = "book", id = item.id, label = meta.title } }
+					binding = { kind = "book", id = item.id, label = meta.title, _account = account } }
 			end
 		end
 		table.sort(items, function(a, b) return a.sortKey < b.sortKey end)
 		_showMenu(self, name or author.name or "?", items, function(choice)
-			self:_showItem(choice.item)
-		end, { kind = "authorBooks", id = authorId, label = name or author.name })
-	end)
+			self:_showItem(choice.item, account)
+		end, { kind = "authorBooks", id = authorId, label = name or author.name,
+			_account = account })
+	end, nil, account)
 end
 
 
-local function _showAuthors(self, libraryId)
+local function _showAuthors(self, libraryId, account)
 	self:_request("GET", "/api/libraries/" .. libraryId .. "/authors?limit=100&sort=" .. _urlEncode("name"), nil, function(root, err)
 		if not root then self:_message("ABS_ERROR", err) return end
 		local entries = {}
@@ -1011,16 +1032,18 @@ local function _showAuthors(self, libraryId)
 			local label = author.name or "?"
 			if tonumber(author.numBooks) then label = label .. " (" .. tostring(author.numBooks) .. ")" end
 			entries[#entries + 1] = { label = label, author = author,
-				binding = { kind = "authorBooks", id = author.id, label = author.name } }
+				binding = { kind = "authorBooks", id = author.id, label = author.name,
+					_account = account } }
 		end
 		_showMenu(self, _text(self, "ABS_AUTHORS"), entries, function(entry)
-			_showAuthorBooks(self, entry.author.id, entry.author.name)
-		end, { kind = "authors", libraryId = libraryId, label = _text(self, "ABS_AUTHORS") })
-	end)
+			_showAuthorBooks(self, entry.author.id, entry.author.name, account)
+		end, { kind = "authors", libraryId = libraryId, label = _text(self, "ABS_AUTHORS"),
+			_account = account })
+	end, nil, account)
 end
 
 
-local function _showSearch(self, libraryId)
+local function _showSearch(self, libraryId, account)
 	local window = Window("text_list", _text(self, "ABS_SEARCH"))
 	window:addWidget(Textinput("textinput", "", function(widget)
 		local query = widget:getValue()
@@ -1036,15 +1059,16 @@ local function _showSearch(self, libraryId)
 					entries[#entries + 1] = {
 						label = meta.title .. (meta.author ~= "" and (" — " .. meta.author) or ""),
 						item = item, sortKey = string.lower(meta.title),
-						binding = { kind = "book", id = item.id, label = meta.title },
+						binding = { kind = "book", id = item.id, label = meta.title, _account = account },
 					}
 				end
 			end
 			table.sort(entries, function(a, b) return a.sortKey < b.sortKey end)
 			_showMenu(self, query, entries, function(choice)
-				self:_showItem(choice.item)
-			end, { kind = "search", libraryId = libraryId, label = _text(self, "ABS_SEARCH") })
-		end)
+				self:_showItem(choice.item, account)
+			end, { kind = "search", libraryId = libraryId, label = _text(self, "ABS_SEARCH"),
+				_account = account })
+		end, nil, account)
 		return true
 	end))
 	self:tieAndShowWindow(window)
@@ -1053,7 +1077,7 @@ end
 
 -- The books in progress, newest first: pick one to continue it. The preset key
 -- still resumes the newest one without a screen.
-function _showContinue(self)
+function _showContinue(self, account)
 	_progressItems(self, function(list, err)
 		if err then self:_message("ABS_ERROR", err) return end
 		if not list or #list == 0 then
@@ -1069,17 +1093,17 @@ function _showContinue(self)
 					" · " .. tostring(percent) .. "% · " .. _clock(item.progress.currentTime),
 				item = item.item,
 				progress = item.progress,
-				binding = { kind = "book", id = item.item.id, label = meta.title },
+				binding = { kind = "book", id = item.item.id, label = meta.title, _account = account },
 			}
 		end
 		_showMenu(self, _text(self, "ABS_RESUME"), entries, function(choice)
-			_playItem(self, choice.item, tonumber(choice.progress.currentTime) or 0)
-		end, { kind = "recent", label = _text(self, "ABS_RESUME") })
-	end)
+			_playItem(self, choice.item, tonumber(choice.progress.currentTime) or 0, account)
+		end, { kind = "recent", label = _text(self, "ABS_RESUME"), _account = account })
+	end, account)
 end
 
 
-local function _showBrowse(self)
+local function _showBrowse(self, account)
 	_libraryId(self, function(libraryId, err)
 		if not libraryId then self:_message("ABS_ERROR", err) return end
 		local books = _text(self, "ABS_BOOKS")
@@ -1088,20 +1112,21 @@ local function _showBrowse(self)
 		local authors = _text(self, "ABS_AUTHORS")
 		local search = _text(self, "ABS_SEARCH")
 		_showMenu(self, _text(self, "ABS_BROWSE"), {
-			{ label = books, run = function() _showBooks(self, libraryId) end,
+			{ label = books, run = function() _showBooks(self, libraryId, account) end,
 				binding = { kind = "items", libraryId = libraryId, sort = "media.metadata.title",
-					desc = false, label = books } },
-			{ label = recent, run = function() _showRecent(self, libraryId) end,
+					desc = false, label = books, _account = account } },
+			{ label = recent, run = function() _showRecent(self, libraryId, account) end,
 				binding = { kind = "items", libraryId = libraryId, sort = "addedAt",
-					desc = true, label = recent } },
-			{ label = series, run = function() _showSeries(self, libraryId) end,
-				binding = { kind = "series", libraryId = libraryId, label = series } },
-			{ label = authors, run = function() _showAuthors(self, libraryId) end,
-				binding = { kind = "authors", libraryId = libraryId, label = authors } },
-			{ label = search, run = function() _showSearch(self, libraryId) end,
-				binding = { kind = "search", libraryId = libraryId, label = search } },
-		}, function(choice) choice.run() end, { kind = "browse", label = _text(self, "ABS_BROWSE") })
-	end)
+					desc = true, label = recent, _account = account } },
+			{ label = series, run = function() _showSeries(self, libraryId, account) end,
+				binding = { kind = "series", libraryId = libraryId, label = series, _account = account } },
+			{ label = authors, run = function() _showAuthors(self, libraryId, account) end,
+				binding = { kind = "authors", libraryId = libraryId, label = authors, _account = account } },
+			{ label = search, run = function() _showSearch(self, libraryId, account) end,
+				binding = { kind = "search", libraryId = libraryId, label = search, _account = account } },
+		}, function(choice) choice.run() end, { kind = "browse", label = _text(self, "ABS_BROWSE"),
+			_account = account })
+	end, account)
 end
 
 
@@ -1129,69 +1154,137 @@ end
 
 function _applyBinding(self, binding)
 	local kind = binding and binding.kind
+	local settings = self:getSettings()
+	local account = binding and binding._account
+	if kind == "server" then
+		if not Accounts.configuredServer(settings, binding.id) then
+			_toast(self, _text(self, "ABS_NOT_CONFIGURED"))
+			return
+		end
+	elseif kind ~= "root" then
+		if account == nil then account = Accounts.defaultId(settings) end
+		if not Accounts.configuredServer(settings, account) then
+			_toast(self, _text(self, "ABS_NOT_CONFIGURED"))
+			return
+		end
+	end
 	if kind == "recent" then
-		_showContinue(self)
+		_showContinue(self, account)
 	elseif kind == "root" then
 		showMenu(self)
+	elseif kind == "server" then
+		_showServerMenu(self, binding.id)
 	elseif kind == "browse" then
-		_showBrowse(self)
+		_showBrowse(self, account)
 	elseif kind == "books" then
-		_showBooks(self, binding.libraryId)
+		_showBooks(self, binding.libraryId, account)
 	elseif kind == "items" then
-		_showItems(self, binding.libraryId, binding.sort, binding.desc, 0, binding.label)
+		_showItems(self, binding.libraryId, binding.sort, binding.desc, 0, binding.label, account)
 	elseif kind == "series" then
-		_showSeries(self, binding.libraryId)
+		_showSeries(self, binding.libraryId, account)
 	elseif kind == "seriesBooks" then
 		self:_request("GET", "/api/libraries/" .. binding.libraryId .. "/series?limit=200&sort=" .. _urlEncode("name"), nil,
 			function(root, err)
 				if not root then self:_message("ABS_ERROR", err) return end
 				for _, series in ipairs(root.results or {}) do
 					if series.id == binding.id then
-						_seriesBooksMenu(self, binding.libraryId, series)
+						_seriesBooksMenu(self, binding.libraryId, series, account)
 						return
 					end
 				end
 				_toast(self, _text(self, "ABS_EMPTY"))
-			end)
+			end, nil, account)
 	elseif kind == "authors" then
-		_showAuthors(self, binding.libraryId)
+		_showAuthors(self, binding.libraryId, account)
 	elseif kind == "authorBooks" then
-		_showAuthorBooks(self, binding.id, binding.label)
+		_showAuthorBooks(self, binding.id, binding.label, account)
 	elseif kind == "search" then
-		_showSearch(self, binding.libraryId)
+		_showSearch(self, binding.libraryId, account)
 	elseif kind == "book" then
 		self:_request("GET", "/api/items/" .. tostring(binding.id), nil, function(item, err)
 			if not item then self:_message("ABS_FAILED", err or "?") return end
-			self:_showItem(item)
-		end)
+			self:_showItem(item, account)
+		end, nil, account)
 	else
 		_toast(self, _text(self, "ABS_KEY_EMPTY"))
 	end
 end
 
 
+-- The resume and browse rows of one server, with that server's cached resume
+-- title on the resume row.
+local function _serverMenuEntries(self, account)
+	local settings = self:getSettings()
+	local cache = settings.resumeCaches and settings.resumeCaches[account]
+	local resumeLabel = _text(self, "ABS_RESUME")
+	if cache and cache.title then
+		resumeLabel = resumeLabel .. ": " .. cache.title
+	end
+	return {
+		{ label = resumeLabel, resume = true,
+			binding = { kind = "recent", label = _text(self, "ABS_RESUME"), _account = account } },
+		{ label = _text(self, "ABS_BROWSE"), browse = true,
+			binding = { kind = "browse", label = _text(self, "ABS_BROWSE"), _account = account } },
+	}
+end
+
+
+_showServerMenu = function(self, account)
+	local settings = self:getSettings()
+	local server = Accounts.configuredServer(settings, account)
+	if not server then
+		self:_message("ABS_NOT_CONFIGURED")
+		return
+	end
+	local label = Accounts.label(server)
+	_showMenu(self, label, _serverMenuEntries(self, account), function(entry)
+		if entry.resume then
+			_showContinue(self, account)
+		else
+			_showBrowse(self, account)
+		end
+	end, { kind = "server", id = account, label = label, _account = account })
+end
+
+
 function showMenu(self)
 	local settings = self:getSettings()
-	if not _configured(settings) then
+	local servers = Accounts.configuredServers(settings)
+	if #servers == 0 then
 		self:_message("ABS_NOT_CONFIGURED")
 		self:settingsShow()
 		return
 	end
-	local resumeLabel = _text(self, "ABS_RESUME")
-	if settings.resumeCache and settings.resumeCache.title then
-		resumeLabel = resumeLabel .. ": " .. settings.resumeCache.title
+	if #servers == 1 then
+		-- One configured server: its Resume and Browse rows are the menu.
+		local account = servers[1].id
+		local entries = _serverMenuEntries(self, account)
+		entries[#entries + 1] = { label = _text(self, "ABS_SETTINGS"), settings = true }
+		_showMenu(self, _text(self, "ABS"), entries, function(entry)
+			if entry.resume then
+				_showContinue(self, account)
+			elseif entry.settings then
+				self:settingsShow()
+			else
+				_showBrowse(self, account)
+			end
+		end, { kind = "root", label = _text(self, "ABS"), _account = account })
+		return
 	end
-	_showMenu(self, _text(self, "ABS"), {
-		{ label = resumeLabel, resume = true, binding = { kind = "recent", label = _text(self, "ABS_RESUME") } },
-		{ label = _text(self, "ABS_BROWSE"), browse = true, binding = { kind = "browse", label = _text(self, "ABS_BROWSE") } },
-		{ label = _text(self, "ABS_SETTINGS"), settings = true },
-	}, function(entry)
-		if entry.resume then
-			_showContinue(self)
-		elseif entry.settings then
-			self:settingsShow()
+	local entries = {}
+	for _, server in ipairs(servers) do
+		local label = Accounts.label(server)
+		entries[#entries + 1] = {
+			label = label, open = server.id,
+			binding = { kind = "server", id = server.id, label = label, _account = server.id },
+		}
+	end
+	entries[#entries + 1] = { label = _text(self, "ABS_SETTINGS"), settings = true }
+	_showMenu(self, _text(self, "ABS"), entries, function(entry)
+		if entry.open then
+			_showServerMenu(self, entry.open)
 		else
-			_showBrowse(self)
+			self:settingsShow()
 		end
 	end, { kind = "root", label = _text(self, "ABS") })
 end
@@ -1223,7 +1316,7 @@ function _continueHere(self)
 			duration = book.duration,
 			metadata = { title = book.title, authorName = book.author },
 		},
-	}, position)
+	}, position, book._account)
 	return true
 end
 
@@ -1233,20 +1326,21 @@ function audiobookshelfGetTrack(self)
 end
 
 
-function audiobookshelfResume(self)
-	return _resumeLatest(self)
+function audiobookshelfResume(self, account)
+	return _resumeLatest(self, account)
 end
 
 
-function audiobookshelfPlayItem(self, itemId, startAt)
+function audiobookshelfPlayItem(self, itemId, startAt, account)
 	if not itemId then return false end
+	if account == nil then account = Accounts.defaultId(self:getSettings()) end
 	self:_request("GET", "/api/items/" .. itemId, nil, function(item, err)
 		if not item then
 			self:_message("ABS_FAILED", err or "?")
 			return
 		end
-		_playItem(self, item, tonumber(startAt) or 0)
-	end)
+		_playItem(self, item, tonumber(startAt) or 0, account)
+	end, nil, account)
 	return true
 end
 
@@ -1306,6 +1400,7 @@ local function _holdPreset(self, slot)
 	settings.bindings[tostring(slot)] = {
 		kind = binding.kind, id = binding.id, libraryId = binding.libraryId,
 		sort = binding.sort, desc = binding.desc, label = binding.label,
+		_account = binding._account or Accounts.defaultId(settings),
 	}
 	self:storeSettings()
 	log:warn("Audiobookshelf: hold on key ", tostring(slot), " bound ", tostring(binding.kind),
@@ -1319,7 +1414,14 @@ local function _pressPreset(self, slot)
 	local settings = self:getSettings()
 	local binding = settings.bindings and settings.bindings[tostring(slot)]
 	if not binding then return EVENT_UNUSED end
-	if not _configured(settings) then return EVENT_UNUSED end
+	local kind = binding.kind
+	local account = binding._account
+	if kind ~= "root" and kind ~= "server" then
+		account = account or Accounts.defaultId(settings)
+		if not Accounts.configured(settings, account) then return EVENT_UNUSED end
+	elseif #Accounts.configuredServers(settings) == 0 then
+		return EVENT_UNUSED
+	end
 	log:warn("Audiobookshelf: key ", tostring(slot), " -> ", tostring(binding.kind), " ",
 		tostring(binding.label))
 	_applyBinding(self, binding)
@@ -1362,40 +1464,161 @@ function _installPresetKeys(self)
 end
 
 
-local function _editSetting(self, key, token, current, numeric, settingsWindow)
+-- Leave the server detail for the server list: hide the detail (and the list
+-- window it was opened from, whose labels may be stale after an edit), then
+-- show a fresh list. The skip flag keeps the pop listener from treating this
+-- as the user pressing Back.
+_backToServers = function(self, detailWindow, listWindow)
+	if detailWindow then
+		detailWindow._keepServer = true
+		detailWindow:hide()
+	end
+	if listWindow then listWindow:hide() end
+	_showServers(self)
+end
+
+
+local function _editServerSetting(self, serverId, key, token, numeric, detailWindow, listWindow)
+	local server = Accounts.server(self:getSettings(), serverId)
+	local current = server and server[key] or ""
 	local window = Window("text_list", _text(self, token))
 	window:addWidget(Textinput("textinput", tostring(current or ""), function(widget)
 		local entered = widget:getValue()
 		if numeric and not tonumber(entered) then return false end
 		local settings = self:getSettings()
-		settings[key] = numeric and tonumber(entered) or entered
+		local target = Accounts.server(settings, serverId)
+		if not target then
+			widget:getWindow():hide()
+			return true
+		end
+		target[key] = numeric and tonumber(entered) or entered
 		self:storeSettings()
 		widget:getWindow():hide()
-		if settingsWindow then settingsWindow:hide() end
-		self:settingsShow()
+		_backToServers(self, detailWindow, listWindow)
 		return true
 	end))
 	self:tieAndShowWindow(window)
 end
 
 
+_confirmDeleteServer = function(self, serverId, detailWindow, listWindow)
+	local server = Accounts.server(self:getSettings(), serverId)
+	if not server then return self:settingsShow() end
+	local entries = {
+		{ label = _text(self, "ABS_DELETE_CONFIRM"), confirm = true },
+		{ label = _text(self, "ABS_CANCEL"), cancel = true },
+	}
+	local title = Accounts.label(server)
+	if title == "" then title = _text(self, "ABS_DELETE") end
+	local window
+	window = _showMenu(self, title, entries, function(entry)
+		window:hide()
+		if entry.confirm then
+			self:_removeServer(serverId)
+			_backToServers(self, detailWindow, listWindow)
+		end
+	end)
+end
+
+
+_showServerSettings = function(self, serverId, listWindow)
+	local server = Accounts.server(self:getSettings(), serverId)
+	if not server then return self:settingsShow() end
+	local function field(key, token, numeric, secret)
+		local value = tostring(server[key] or "")
+		local shown = secret and (value ~= "" and "••••••" or "") or value
+		return { label = _text(self, token) .. ": " .. shown, key = key, token = token,
+			numeric = numeric }
+	end
+	local entries = {
+		field("name", "ABS_NAME", false, false),
+		field("host", "ABS_SERVER", false, false),
+		field("port", "ABS_PORT", true, false),
+		field("apiKey", "ABS_API_KEY", false, true),
+		field("libraryId", "ABS_LIBRARY", false, false),
+		{ label = _text(self, "ABS_PROGRESS") .. ": " ..
+			_text(self, server.progress == false and "ABS_OFF" or "ABS_ON"), toggle = "progress" },
+		{ label = _text(self, "ABS_TEST"), test = true },
+		{ label = _text(self, "ABS_DELETE"), delete = true },
+	}
+	local title = Accounts.label(server)
+	if title == "" then title = _text(self, "ABS_SERVER_SETTINGS") end
+	local window
+	window = _showMenu(self, title, entries, function(entry)
+		if entry.delete then
+			_confirmDeleteServer(self, serverId, window, listWindow)
+			return
+		end
+		if entry.toggle then
+			local current = self:getSettings()
+			local target = Accounts.server(current, serverId)
+			if not target then return end
+			target.progress = (target.progress == false)
+			self:storeSettings()
+			_backToServers(self, window, listWindow)
+			return
+		end
+		if entry.test then
+			self:_request("GET", "/api/libraries", nil, function(root, err)
+				if not root then self:_message("ABS_ERROR", err) return end
+				local names = {}
+				for _, library in ipairs(root.libraries or {}) do
+					names[#names + 1] = (library.name or "?") .. " (" .. tostring(library.mediaType or "?") .. ")"
+				end
+				local resultWindow = Window("text_list", _text(self, "ABS_SERVER_SETTINGS"))
+				resultWindow:addWidget(Textarea("text", #names > 0 and table.concat(names, "\n") or _text(self, "ABS_EMPTY")))
+				self:tieAndShowWindow(resultWindow)
+			end, nil, serverId)
+			return
+		end
+		_editServerSetting(self, serverId, entry.key, entry.token, entry.numeric, window, listWindow)
+	end)
+	-- Back from the detail closes it and reveals the server list again. A
+	-- server that was added and never filled in is dropped instead of staying
+	-- in the list as an empty row.
+	window:addListener(EVENT_WINDOW_POP, function()
+		local current = self:getSettings()
+		local target = Accounts.server(current, serverId)
+		if window._keepServer or not target or not Accounts.isEmptyServer(target) then return end
+		Accounts.removeServer(current, serverId)
+		self:storeSettings()
+		local timer
+		timer = Timer(10, function()
+			if listWindow then listWindow:hide() end
+			_showServers(self)
+		end, true)
+		timer:start()
+	end)
+end
+
+
+_showServers = function(self)
+	local entries = {}
+	for _, server in ipairs(Accounts.list(self:getSettings())) do
+		local label = Accounts.label(server)
+		if label == "" then label = "?" end
+		entries[#entries + 1] = { label = label, serverId = server.id }
+	end
+	entries[#entries + 1] = { label = _text(self, "ABS_ADD_SERVER"), add = true }
+	local window
+	window = _showMenu(self, _text(self, "ABS_SERVERS"), entries, function(entry)
+		if entry.add then
+			local settings = self:getSettings()
+			local server = Accounts.addServer(settings)
+			self:storeSettings()
+			_showServerSettings(self, server.id, window)
+			return
+		end
+		_showServerSettings(self, entry.serverId, window)
+	end)
+end
+
+
 function settingsShow(self)
 	local settings = self:getSettings()
-	local fields = {
-		{ "host", "ABS_SERVER", settings.host, false },
-		{ "port", "ABS_PORT", settings.port, true },
-		{ "apiKey", "ABS_API_KEY", settings.apiKey, false },
-		{ "libraryId", "ABS_LIBRARY", settings.libraryId, false },
-	}
-	local entries = {}
-	for i, field in ipairs(fields) do
-		local secret = field[1] == "apiKey"
-		local shown = secret and ((field[3] or "") ~= "" and "••••••" or "") or tostring(field[3] or "")
-		entries[i] = { label = _text(self, field[2]) .. ": " .. shown, field = field }
-	end
-	entries[#entries + 1] = {
-		label = _text(self, "ABS_PROGRESS") .. ": " .. _text(self, settings.progress == false and "ABS_OFF" or "ABS_ON"),
-		toggle = "progress",
+	local entries = {
+		{ label = _text(self, "ABS_SERVERS") .. " (" .. tostring(#Accounts.list(settings)) .. ")",
+			servers = true },
 	}
 	-- the preset keys, and how they are set
 	for slot = 1, 6 do
@@ -1408,10 +1631,12 @@ function settingsShow(self)
 		end
 	end
 	entries[#entries + 1] = { label = _text(self, "ABS_KEY_HINT"), hint = true }
-	entries[#entries + 1] = { label = _text(self, "ABS_TEST"), test = true }
 	local settingsWindow
-	settingsWindow = _showMenu(self, self:string("ABS_SERVER_SETTINGS"), entries, function(entry)
-		if entry.hint then
+	settingsWindow = _showMenu(self, _text(self, "ABS_SERVER_SETTINGS"), entries, function(entry)
+		if entry.servers then
+			settingsWindow:hide()
+			_showServers(self)
+		elseif entry.hint then
 			return
 		elseif entry.clearKey then
 			local current = self:getSettings()
@@ -1419,28 +1644,35 @@ function settingsShow(self)
 			self:storeSettings()
 			settingsWindow:hide()
 			self:settingsShow()
-		elseif entry.toggle then
-			local current = self:getSettings()
-			current[entry.toggle] = (current[entry.toggle] == false)
-			self:storeSettings()
-			settingsWindow:hide()
-			self:settingsShow()
-		elseif entry.test then
-			self:_request("GET", "/api/libraries", nil, function(root, err)
-				if not root then self:_message("ABS_ERROR", err) return end
-				local names = {}
-				for _, library in ipairs(root.libraries or {}) do
-					names[#names + 1] = (library.name or "?") .. " (" .. tostring(library.mediaType or "?") .. ")"
-				end
-				local window = Window("text_list", _text(self, "ABS_SERVER_SETTINGS"))
-				window:addWidget(Textarea("text", #names > 0 and table.concat(names, "\n") or _text(self, "ABS_EMPTY")))
-				self:tieAndShowWindow(window)
-			end)
-		else
-			local field = entry.field
-			_editSetting(self, field[1], field[2], field[3], field[4], settingsWindow)
 		end
 	end)
+end
+
+
+-- Delete one server: stop playback if it owns the current book, drop its
+-- preset bindings, resume cache and in-memory state, keep everything else.
+function _removeServer(self, serverId)
+	local settings = self:getSettings()
+	local book = self.book
+	local current = self.currentSong
+	local owns = (book and book._account == serverId) or (current and current._account == serverId)
+	if owns then
+		if self.stationTimer then
+			self.stationTimer:stop()
+			self.stationTimer = nil
+		end
+		self:_stopProgressTimer()
+		self.queueGeneration = (self.queueGeneration or 0) + 1
+		local player = _streamPlayer()
+		if type(player) == "table" then pcall(function() player:stop() end) end
+		self.currentSong, self.book, self.queue = nil, nil, {}
+		self.queueIndex, self.sessionId, self.trackStart = 0, nil, nil
+		self.paused = false
+		lastEvent = "stopped"
+	end
+	if self.progressMaps then self.progressMaps[serverId] = nil end
+	Accounts.removeServer(settings, serverId)
+	self:storeSettings()
 end
 
 
@@ -1455,6 +1687,7 @@ function init(self)
 	self.queue = {}
 	self.queueIndex = 0
 	self.queueGeneration = 0
+	self.progressMaps = {}
 	lastEvent = "none"
 
 	-- Hardware transport keys while an audiobook is playing; otherwise the stock
@@ -1505,10 +1738,16 @@ function init(self)
 	-- numeric setting of an earlier version named becomes a binding for the
 	-- recently played list, so an existing setup keeps working.
 	local settings = self:getSettings()
+	local _, migrated = Accounts.upgradeSettings(settings)
+	if migrated then self:storeSettings() end
 	settings.bindings = settings.bindings or {}
 	local legacy = tonumber(settings.resumePreset) or 0
-	if legacy >= 1 and legacy <= 6 and not settings.bindings[tostring(legacy)] then
-		settings.bindings[tostring(legacy)] = { kind = "recent", label = _text(self, "ABS_RESUME") }
+	if legacy > 0 then
+		if legacy >= 1 and legacy <= 6 and not settings.bindings[tostring(legacy)] then
+			settings.bindings[tostring(legacy)] = { kind = "recent", label = _text(self, "ABS_RESUME"),
+				_account = Accounts.defaultId(settings) }
+		end
+		settings.resumePreset = nil
 		self:storeSettings()
 	end
 	local attempts = 0
@@ -1523,17 +1762,20 @@ function init(self)
 	end
 	install()
 
-	-- Keep the cached resume target warm, so the preset key needs no round trip.
+	-- Keep the cached resume targets warm, so the preset keys need no round trip.
+	local function refreshResumeCaches(applet)
+		for _, server in ipairs(Accounts.configuredServers(applet:getSettings())) do
+			_resumeTarget(applet, function() end, server.id)
+		end
+	end
 	local refresh = Timer(300000, function()
-		if not _configured(self:getSettings()) then return end
 		if self:audiobookshelfIsPlaying() then return end
-		_resumeTarget(self, function() end)
+		refreshResumeCaches(self)
 	end)
 	refresh:start()
 	self.refreshTimer = refresh
 	local warm = Timer(30000, function()
-		if not _configured(self:getSettings()) then return end
-		_resumeTarget(self, function() end)
+		refreshResumeCaches(self)
 	end, true)
 	warm:start()
 end

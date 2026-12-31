@@ -8,6 +8,36 @@ ABS_SERVER_SETTINGS
 	EN	Audiobookshelf server
 	FR	Serveur Audiobookshelf
 
+ABS_SERVERS
+	DE	Server
+	EN	Servers
+	FR	Serveurs
+
+ABS_ADD_SERVER
+	DE	Neu hinzufügen
+	EN	Add new
+	FR	Ajouter
+
+ABS_NAME
+	DE	Anzeigename
+	EN	Name
+	FR	Nom
+
+ABS_DELETE
+	DE	Löschen
+	EN	Delete
+	FR	Supprimer
+
+ABS_DELETE_CONFIRM
+	DE	Server und seine gespeicherten Einträge löschen
+	EN	Delete this server and its saved items
+	FR	Supprimer ce serveur et ses éléments enregistrés
+
+ABS_CANCEL
+	DE	Abbrechen
+	EN	Cancel
+	FR	Annuler
+
 ABS_SETTINGS
 	DE	Einstellungen
 	EN	Settings
@@ -54,9 +84,9 @@ ABS_OFF
 	FR	Désactivé
 
 ABS_NOT_CONFIGURED
-	DE	Server und API-Schlüssel in den Einstellungen eintragen.
-	EN	Enter the server and API key in the settings.
-	FR	Saisissez le serveur et la clé API dans les paramètres.
+	DE	Server mit Adresse und API-Schlüssel in den Einstellungen hinzufügen.
+	EN	Add a server with address and API key in the settings.
+	FR	Ajoutez un serveur avec adresse et clé API dans les paramètres.
 
 ABS_LOADING
 	DE	Lade …

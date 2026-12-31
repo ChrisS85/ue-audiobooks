@@ -18,17 +18,11 @@ end
 
 function defaultSettings(meta)
 	return {
-		host = "",
-		port = 13378,
-		apiKey = "",
-		libraryId = "",
-		-- Preset key 1..6 that means "resume the latest audiobook"; 0 = none.
-		resumePreset = 0,
-		-- Report the listening position back to the server (continue listening).
-		progress = true,
-		-- Last book seen in /api/me/items-in-progress, so the preset key works
-		-- without waiting for a round trip.
-		resumeCache = nil,
+		servers = {},
+		nextServerId = 1,
+		-- Preset key bindings (settings.bindings) and per-server resume caches.
+		bindings = {},
+		resumeCaches = {},
 	}
 end
 
