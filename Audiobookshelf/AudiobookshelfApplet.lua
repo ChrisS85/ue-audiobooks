@@ -349,30 +349,52 @@ local function _toast(self, text)
 end
 
 
+local function _fillMenu(self, menu, entries, activate)
+	local items = {}
+	if not entries or #entries == 0 then
+		items[1] = { text = self:string("ABS_EMPTY"), weight = 1 }
+	else
+		for i, entry in ipairs(entries) do
+			local selected = entry
+			items[i] = {
+				text = entry.label or "?",
+				weight = i,
+				sound = "WINDOWSHOW",
+				callback = function() activate(selected) end,
+			}
+		end
+	end
+	menu:setItems(items)
+end
+
+
+local function _setMenuContents(self, window, entries, activate, binding)
+	_fillMenu(self, window._absMenu, entries, activate)
+	window._absEntries = entries
+	window._absBinding = binding
+end
+
+
+-- Rebuild a menu from the settings when it becomes the top screen again, so a
+-- Back from a screen that changed something does not show old rows.
+local function _refreshOnActive(window, refresh)
+	window:addListener(EVENT_WINDOW_ACTIVE, function()
+		refresh()
+		return EVENT_UNUSED
+	end)
+end
+
+
 local function _showMenu(self, title, entries, activate, binding)
 	local window = Window("text_list", title)
 	local menu = SimpleMenu("menu")
 	menu:setComparator(SimpleMenu.itemComparatorWeightAlpha)
-	if not entries or #entries == 0 then
-		menu:addItem({ text = self:string("ABS_EMPTY"), weight = 1 })
-	else
-		for i, entry in ipairs(entries) do
-			local selected = entry
-			menu:addItem({
-				text = entry.label or "?",
-				weight = i,
-				sound = "WINDOWSHOW",
-				callback = function() activate(selected, i) end,
-			})
-		end
-	end
-	window:addWidget(menu)
 	window._audiobookshelf = true
 	-- What a held preset key stores while this screen is up: the highlighted row's
 	-- own target when it carries one, otherwise the screen's.
 	window._absMenu = menu
-	window._absEntries = entries
-	window._absBinding = binding
+	_setMenuContents(self, window, entries, activate, binding)
+	window:addWidget(menu)
 	if menu.setSelectedIndex and entries and #entries > 0 then
 		menu:setSelectedIndex(1)
 	end
@@ -1306,20 +1328,14 @@ _showServerMenu = function(self, account)
 end
 
 
-function showMenu(self)
-	local settings = self:getSettings()
-	local servers = Accounts.configuredServers(settings)
-	if #servers == 0 then
-		self:_message("ABS_NOT_CONFIGURED")
-		self:settingsShow()
-		return
-	end
+local function _rootMenuData(self)
+	local servers = Accounts.configuredServers(self:getSettings())
 	if #servers == 1 then
 		-- One configured server: its Resume and Browse rows are the menu.
 		local account = servers[1].id
 		local entries = _serverMenuEntries(self, account)
 		entries[#entries + 1] = { label = _text(self, "ABS_SETTINGS"), settings = true }
-		_showMenu(self, _text(self, "ABS"), entries, function(entry)
+		return entries, function(entry)
 			if entry.resume then
 				_showContinue(self, account)
 			elseif entry.settings then
@@ -1327,8 +1343,7 @@ function showMenu(self)
 			else
 				_showBrowse(self, account)
 			end
-		end, { kind = "root", label = _text(self, "ABS"), _account = account })
-		return
+		end, { kind = "root", label = _text(self, "ABS"), _account = account }
 	end
 	local entries = {}
 	for _, server in ipairs(servers) do
@@ -1339,13 +1354,30 @@ function showMenu(self)
 		}
 	end
 	entries[#entries + 1] = { label = _text(self, "ABS_SETTINGS"), settings = true }
-	_showMenu(self, _text(self, "ABS"), entries, function(entry)
+	return entries, function(entry)
 		if entry.open then
 			_showServerMenu(self, entry.open)
 		else
 			self:settingsShow()
 		end
-	end, { kind = "root", label = _text(self, "ABS") })
+	end, { kind = "root", label = _text(self, "ABS") }
+end
+
+
+function showMenu(self)
+	local servers = Accounts.configuredServers(self:getSettings())
+	if #servers == 0 then
+		self:_message("ABS_NOT_CONFIGURED")
+		self:settingsShow()
+		return
+	end
+	local entries, activate, binding = _rootMenuData(self)
+	local window = _showMenu(self, _text(self, "ABS"), entries, activate, binding)
+	-- Adding or deleting a server changes the rows; rebuild when Back returns here.
+	_refreshOnActive(window, function()
+		local refreshed, refreshedActivate, refreshedBinding = _rootMenuData(self)
+		_setMenuContents(self, window, refreshed, refreshedActivate, refreshedBinding)
+	end)
 end
 
 
@@ -1513,7 +1545,7 @@ _backToServers = function(self, detailWindow, listWindow)
 end
 
 
-local function _editServerSetting(self, serverId, key, token, numeric, detailWindow, listWindow)
+local function _editServerSetting(self, serverId, key, token, numeric)
 	local server = Accounts.server(self:getSettings(), serverId)
 	local current = server and server[key] or ""
 	local window = Window("text_list", _text(self, token))
@@ -1528,8 +1560,9 @@ local function _editServerSetting(self, serverId, key, token, numeric, detailWin
 		end
 		target[key] = numeric and tonumber(entered) or entered
 		self:storeSettings()
+		-- Hiding the input reveals the server screen again; its refresh listener
+		-- updates the edited row and keeps it selected.
 		widget:getWindow():hide()
-		_backToServers(self, detailWindow, listWindow)
 		return true
 	end))
 	self:tieAndShowWindow(window)
@@ -1559,27 +1592,33 @@ end
 _showServerSettings = function(self, serverId, listWindow)
 	local server = Accounts.server(self:getSettings(), serverId)
 	if not server then return self:settingsShow() end
-	local function field(key, token, numeric, secret)
-		local value = tostring(server[key] or "")
-		local shown = secret and (value ~= "" and "••••••" or "") or value
-		return { label = _text(self, token) .. ": " .. shown, key = key, token = token,
-			numeric = numeric }
-	end
-	local entries = {
-		field("name", "ABS_NAME", false, false),
-		field("host", "ABS_SERVER", false, false),
-		field("port", "ABS_PORT", true, false),
-		field("apiKey", "ABS_API_KEY", false, true),
-		field("libraryId", "ABS_LIBRARY", false, false),
-		{ label = _text(self, "ABS_PROGRESS") .. ": " ..
-			_text(self, server.progress == false and "ABS_OFF" or "ABS_ON"), toggle = "progress" },
-		{ label = _text(self, "ABS_TEST"), test = true },
-		{ label = _text(self, "ABS_DELETE"), delete = true },
-	}
-	local title = Accounts.label(server)
-	if title == "" then title = _text(self, "ABS_SERVER_SETTINGS") end
 	local window
-	window = _showMenu(self, title, entries, function(entry)
+	local fill
+	local function build()
+		local current = Accounts.server(self:getSettings(), serverId)
+		if not current then return nil, nil end
+		local function field(key, token, numeric, secret)
+			local value = tostring(current[key] or "")
+			local shown = secret and (value ~= "" and "••••••" or "") or value
+			return { label = _text(self, token) .. ": " .. shown, key = key, token = token,
+				numeric = numeric }
+		end
+		local entries = {
+			field("name", "ABS_NAME", false, false),
+			field("host", "ABS_SERVER", false, false),
+			field("port", "ABS_PORT", true, false),
+			field("apiKey", "ABS_API_KEY", false, true),
+			field("libraryId", "ABS_LIBRARY", false, false),
+			{ label = _text(self, "ABS_PROGRESS") .. ": " ..
+				_text(self, current.progress == false and "ABS_OFF" or "ABS_ON"), toggle = "progress" },
+			{ label = _text(self, "ABS_TEST"), test = true },
+			{ label = _text(self, "ABS_DELETE"), delete = true },
+		}
+		local title = Accounts.label(current)
+		if title == "" then title = _text(self, "ABS_SERVER_SETTINGS") end
+		return entries, title
+	end
+	local function activate(entry)
 		if entry.delete then
 			_confirmDeleteServer(self, serverId, window, listWindow)
 			return
@@ -1590,7 +1629,7 @@ _showServerSettings = function(self, serverId, listWindow)
 			if not target then return end
 			target.progress = (target.progress == false)
 			self:storeSettings()
-			_backToServers(self, window, listWindow)
+			fill()
 			return
 		end
 		if entry.test then
@@ -1606,8 +1645,18 @@ _showServerSettings = function(self, serverId, listWindow)
 			end, nil, serverId)
 			return
 		end
-		_editServerSetting(self, serverId, entry.key, entry.token, entry.numeric, window, listWindow)
-	end)
+		_editServerSetting(self, serverId, entry.key, entry.token, entry.numeric)
+	end
+	fill = function()
+		local entries, title = build()
+		if not entries then return end
+		_setMenuContents(self, window, entries, activate, nil)
+		if title and window.setTitle then window:setTitle(title) end
+	end
+	local entries, title = build()
+	if not entries then return self:settingsShow() end
+	window = _showMenu(self, title, entries, activate)
+	_refreshOnActive(window, fill)
 	-- Back from the detail closes it and reveals the server list again. A
 	-- server that was added and never filled in is dropped instead of staying
 	-- in the list as an empty row.
@@ -1628,15 +1677,18 @@ end
 
 
 _showServers = function(self)
-	local entries = {}
-	for _, server in ipairs(Accounts.list(self:getSettings())) do
-		local label = Accounts.label(server)
-		if label == "" then label = "?" end
-		entries[#entries + 1] = { label = label, serverId = server.id }
-	end
-	entries[#entries + 1] = { label = _text(self, "ABS_ADD_SERVER"), add = true }
 	local window
-	window = _showMenu(self, _text(self, "ABS_SERVERS"), entries, function(entry)
+	local function build()
+		local entries = {}
+		for _, server in ipairs(Accounts.list(self:getSettings())) do
+			local label = Accounts.label(server)
+			if label == "" then label = "?" end
+			entries[#entries + 1] = { label = label, serverId = server.id }
+		end
+		entries[#entries + 1] = { label = _text(self, "ABS_ADD_SERVER"), add = true }
+		return entries
+	end
+	local function activate(entry)
 		if entry.add then
 			local settings = self:getSettings()
 			local server = Accounts.addServer(settings)
@@ -1645,22 +1697,31 @@ _showServers = function(self)
 			return
 		end
 		_showServerSettings(self, entry.serverId, window)
+	end
+	window = _showMenu(self, _text(self, "ABS_SERVERS"), build(), activate)
+	_refreshOnActive(window, function()
+		_setMenuContents(self, window, build(), activate, nil)
 	end)
 end
 
 
 function settingsShow(self)
-	local settings = self:getSettings()
-	local entries = {
-		{ label = _text(self, "ABS_SERVERS") .. " (" .. tostring(#Accounts.list(settings)) .. ")",
-			servers = true },
-	}
-	local settingsWindow
-	settingsWindow = _showMenu(self, _text(self, "ABS_SERVER_SETTINGS"), entries, function(entry)
+	local window
+	local function build()
+		local settings = self:getSettings()
+		return {
+			{ label = _text(self, "ABS_SERVERS") .. " (" .. tostring(#Accounts.list(settings)) .. ")",
+				servers = true },
+		}
+	end
+	local function activate(entry)
 		if entry.servers then
-			settingsWindow:hide()
 			_showServers(self)
 		end
+	end
+	window = _showMenu(self, _text(self, "ABS_SERVER_SETTINGS"), build(), activate)
+	_refreshOnActive(window, function()
+		_setMenuContents(self, window, build(), activate, nil)
 	end)
 end
 
